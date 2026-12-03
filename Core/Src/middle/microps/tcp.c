@@ -76,17 +76,17 @@ struct pseudo_hdr {
 
 // 送信シーケンスの構造体
 struct snd_vars {
-	uint32_t	nxt;
-	uint32_t	una;
-	uint16_t	wnd;
-	uint16_t	up;
-	uint32_t	wl1;
-	uint32_t	wl2;
+	uint32_t	nxt;	// 次に送るseq
+	uint32_t	una;	// 送信済みで未ackの最古のseq
+	uint16_t	wnd;	// 相手の受信ウィンドウ : snd.unaから数えて何倍とまで送ってよいか
+	uint16_t	up;		// 送信する緊急ポインタ
+	uint32_t	wl1;	// windlw last : 送信ウィンドウを最後に更新したセグメントのseq ※ 相手から来たセグメントのヘッダの値
+	uint32_t	wl2;	// windlw last : 送信ウィンドウを最後に更新したセグメントのack ※ 相手から来たセグメントのヘッダの値
 };
 
 // 受信シーケンスの構造体
 struct rcv_vars {
-	uint32_t	nxt;
+	uint32_t	nxt;	// 次に期待するシーケンス番号
 	uint16_t	wnd;
 	uint16_t	up;
 };
@@ -128,6 +128,7 @@ struct tcp_pcb {
 typedef struct {
 	osMutexId		lock;					// ミューテックス
 	struct	tcp_pcb	pcbs[TCP_PCB_SIZE];		// TCP制御ブロック
+	uint8_t send_buf[IP_PAYLOAD_SIZE_MAX];
 } TCP_CB;
 static TCP_CB tcp_cb;
 #define get_myself() (&tcp_cb)
@@ -231,7 +232,7 @@ static void tcp_print(const uint8_t *data, size_t len)
 			TCP_DBG_PRINT("opt:[%d]: kind=%d (%s)", i++, *opt, tcp_flg_ntoa(*opt));
 			opt++;
 		} else {
-			TCP_DBG_PRINT("opt:[%d]: kind=%d, len=%d", i++, *opt, tcp_flg_ntoa(*opt), *(opt+1));
+			TCP_DBG_PRINT("opt:[%d]: kind=%d (%s) len=%d", i++, *opt, tcp_flg_ntoa(*opt), *(opt+1));
 			opt += *(opt+1);
 		}
 	}
@@ -334,7 +335,8 @@ static void tcp_pcb_release(struct tcp_pcb * pcb)
 // TCPセグメントの組み立てと出力
 static ssize_t tcp_output_segment(uint32_t seq, uint32_t ack, uint8_t flg, uint16_t wnd, const uint8_t *data, size_t len, ip_endp_t local, ip_endp_t remote)
 {
-	uint8_t buf[IP_PAYLOAD_SIZE_MAX] = {};		// ★ 後で外に出す
+	TCP_CB *this = get_myself();
+	uint8_t *buf = this->send_buf;		// ★ 後で外に出す
 	struct tcp_hdr *hdr;
 	uint8_t hlen;
 	struct pseudo_hdr pseudo;
@@ -390,6 +392,7 @@ static ssize_t tcp_output(struct tcp_pcb *pcb, uint8_t flg, const uint8_t *data,
 static void tcp_segment_arrives(struct seg_info *seg, uint8_t flags, const uint8_t *data, size_t len, ip_endp_t local, ip_endp_t remote)
 {
 	struct tcp_pcb *pcb;
+	int32_t acceptable = 0;
 	
 	// 制御ブロックの取得
 	pcb = tcp_pcb_select(local, remote);
@@ -453,6 +456,56 @@ static void tcp_segment_arrives(struct seg_info *seg, uint8_t flags, const uint8
 			}
 			// 4th other text or contorol
 	}
+	// 1st chech sequence number
+	switch (pcb->state) {
+		case TCP_STATE_SYN_RECEIVED:
+		case TCP_STATE_ESTABLISHED:
+		// 受信セグメントに制御フラグやデータがない
+		if (!seg->len) {
+			// 受信バッファに空きがない
+			if (!pcb->rcv.wnd) {
+				// 受信したシーケンス番号が期待通り
+				if (seg->seq == pcb->rcv.nxt) {
+					acceptable = 1;
+				}
+			// 受信バッファに空きがある
+			} else {
+				// 期待するシーケンス番号以上 かつ 受信ウィンドウの範囲に含まれている
+				if (pcb->rcv.nxt <= seg->seq && seg->seq < pcb->rcv.nxt + pcb->rcv.wnd) {
+					acceptable = 1;
+				}
+			}
+		// 受信セグメントに制御フラグやデータがある
+		} else {
+			// 受信バッファに空きがない
+			if (!pcb->rcv.wnd) {
+				// not acceptable
+			// 受信バッファに空きがある
+			} else {
+				if (((pcb->rcv.nxt <= seg->seq) && (seg->seq < pcb->rcv.nxt + pcb->rcv.wnd)) ||									// 期待しているシーケンス以上で受信バッファに入る範囲
+					((pcb->rcv.nxt <= seg->seq + seg->len - 1) && (seg->seq + seg->len - 1 < pcb->rcv.nxt + pcb->rcv.wnd))) {	// セグメントの末尾がウィンドウの右端より手前にある (先頭が rcv.nxt より前から始まる再送 (前半は重複、後半が新規) を受理する)
+					acceptable = 1;
+				}
+			}
+		}
+		// 受け入れできない場合は、現時点での受け入れができているシーケンス番号とウィンドウサイズを伝えるための確認応答を送信
+		if (!acceptable) {
+			if (!TCP_FLG_ISSET(flags, TCP_FLG_RST)) {
+tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+			}
+			return;
+		}
+ 		/*
+		In the following it is assumed that the segment is the idealized
+		segment that begins at RCV.NXT and does not exceed the window.
+		One could tailor actual segments to fit this assumption by
+		trimming off any portions that Lie outside the window (including
+		SYN and FIN), and only processing further if the segment then
+		begins at TCV.NXT. Segments with higher begining sequence
+		numbers may be held for later processing.
+		*/
+	}
+	
 	// 5th check the ACK field
 	// CLOSEDとLISTEN以外の状態では、SYNフラグを含む何かしらのデータを送信しており、
 	// 到着セグメントには必ず確認応答番号が含まれているはず。したがって、コントロールビットにACKフラグがない場合は、破棄して終了
@@ -461,20 +514,70 @@ static void tcp_segment_arrives(struct seg_info *seg, uint8_t flags, const uint8
 		return;
 	}
 	switch (pcb->state) {
-		case TCP_STATE_SYN_RECEIVED:
-			// 未確認のシーケンス番号以上 かつ 次に送信する予定のシーケンス番号以下である
-			if ((pcb->snd.una <= seg->ack) && (seg->ack <= pcb->snd.nxt)) {
-				// コネクション確立
-				TCP_STATE_CHANGE(pcb, TCP_STATE_ESTABLISHED);
-				// タスク起床
-				osSignalSet(pcb->thread_id, TCP_EVENT_TEMP);
-			// 不正な確認応答
-			} else {
-				tcp_output_segment(seg->ack, 0, TCP_FLG_RST, 0, NULL, 0, local, remote);
+	case TCP_STATE_SYN_RECEIVED:
+		// 未確認のシーケンス番号以上 かつ 次に送信する予定のシーケンス番号以下である
+		if ((pcb->snd.una <= seg->ack) && (seg->ack <= pcb->snd.nxt)) {
+			// コネクション確立
+			TCP_STATE_CHANGE(pcb, TCP_STATE_ESTABLISHED);
+			// タスク起床
+			osSignalSet(pcb->thread_id, TCP_EVENT_TEMP);
+		// 不正な確認応答
+		} else {
+			tcp_output_segment(seg->ack, 0, TCP_FLG_RST, 0, NULL, 0, local, remote);
+			return;
+		}
+	case TCP_STATE_ESTABLISHED:
+		if (pcb->snd.una < seg->ack && seg->ack <= pcb->snd.nxt) {
+			pcb->snd.una = seg->ack;
+			/* To do: Any segments on the retransmission queue
+				which are thereby entirely acknowledged are removed */
+			/*ignore: Users should receive positive acknowledgements for buffers
+				which have been SENT and fully acknowledged
+				(i.e., SEND buffer should be returned with "ok" responce) */
+			// 送信ウィンドウを最後に更新したセグメントのseq が 受信よりも大きい or 同じ and 送信ウィンドウを最後に更新したセグメントのack が受信ackよりも大きい
+			// → 新しいセグメントかどうかのチェック
+			if (pcb->snd.wl1 < seg->seq || (pcb->snd.wl1 == seg->seq && pcb->snd.wl2 <= seg->ack)) {
+				pcb->snd.wnd = seg->wnd;
+				pcb->snd.wl1 = seg->seq;
+				pcb->snd.wl2 = seg->ack;
+				
+			// 既に確認済みのack 
+			} else if (seg->ack < pcb->snd.una) {
+				// ignore
+				
+			// 未送信のシーケンス番号に対する確認応答
+			} else if (pcb->snd.nxt < seg->ack) {
+				tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
 				return;
 			}
 			break;
+		}
 	}
+	// 7th, process the segment text
+	 switch (pcb->state) {
+	 case TCP_STATE_ESTABLISHED:
+	 	// データが含まれている場合
+	 	if (len) {
+	 		// 期待するシーケンス番号じゃなかった or 受信バッファに入らない
+	 		if (pcb->rcv.nxt != seg->seq || pcb->rcv.wnd < len) {
+	 			// Note: Request the optimal segment
+				tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+				return;
+	 		}
+	 		TCP_DBG_PRINT("copy segment text, len=%d, wnd=%d", len, pcb->rcv.wnd);
+	 		// データにコピー
+	 		memcpy(pcb->buf + (sizeof(pcb->buf) - pcb->rcv.wnd), data, len);
+	 		// シーケンス情報の更新
+	 		pcb->rcv.nxt = seg->seq + len;
+	 		// ウィンドウの更新
+	 		pcb->rcv.wnd -= len;
+	 		// 確認応答の送信
+	 		tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+			// 受信バッファを待つタスクを起床
+			osSignalSet(pcb->thread_id, TCP_EVENT_TEMP);
+	 	}
+	 	break;
+	 }
 	// later
 }
 
@@ -618,8 +721,10 @@ AGAIN:
 	// waiting for state changed
 	state = pcb->state;
 	while (pcb->state == state) {
-		// イベント待機
+		// イベント待機（ミューテックスはいったん解放）
+		osMutexRelease(this->lock);
 		evt = osSignalWait(TCP_EVENT_ALL_EVENT, osWaitForever);
+		osMutexWait(this->lock, osWaitForever);
 		// シグナル受信
 		if ((evt.status != osEventSignal) || (evt.value.signals & TCP_EVENT_INTERRUPT)) {
 			TCP_DBG_PRINT("interrupted");
@@ -682,4 +787,119 @@ osStatus tcp_cmd_close(int32_t desc)
 	tcp_pcb_release(pcb);
 	osMutexRelease(this->lock);
 	return osOK;
+}
+
+ssize_t tcp_cmd_send(int32_t desc, uint8_t *data, size_t len)
+{
+	TCP_CB *this = get_myself();
+	struct tcp_pcb *pcb;
+	ssize_t sent = 0;
+	size_t cap, slen;
+	osEvent evt;
+	
+	osMutexWait(this->lock, osWaitForever);
+	pcb = tcp_pcb_get(desc);
+	if (pcb == NULL) {
+		TCP_ERR_PRINT("pcb not found, desc=%d", desc);
+		osMutexRelease(this->lock);
+		return osErrorResource;
+	}
+RETRY:
+	switch (pcb->state) {
+	case TCP_STATE_SYN_RECEIVED:
+		// すべてのデータを送りきるまでループ
+		while (sent < (ssize_t)len) {
+			// 相手のキャパシティを計算
+			// 相手の受信ウィンドウサイズからすでに送ったデータの長さを引く
+			cap = pcb->snd.wnd - (pcb->snd.nxt - pcb->snd.una);
+			// 相手のバッファがパンパン
+			if (!cap) {
+				// イベント待機（ミューテックスはいったん解放）
+				osMutexRelease(this->lock);
+				evt = osSignalWait(TCP_EVENT_TEMP, osWaitForever);
+				osMutexWait(this->lock, osWaitForever);
+				if ((evt.status != osEventSignal) || (evt.value.signals & TCP_EVENT_INTERRUPT)) {
+					TCP_DBG_PRINT("interrupted");
+					if (!sent) {
+						tcp_pcb_release(pcb);
+						return -1;
+					}
+					break;
+				}
+				// リトライ
+				goto RETRY;
+			}
+			// 送信サイズを決定
+			slen = MIN(MIN(pcb->mss, len - sent), cap);
+			// ACKフラグとPSHフラグを指定 PSHは、データを速やかにアプリケーションに引き渡すという意味だが、実際にはあまり意味をなさないという
+			if (tcp_output(pcb, (TCP_FLG_ACK | TCP_FLG_PSH), NULL, 0) == -1) {
+				TCP_ERR_PRINT("tcp_output() failure");
+				TCP_STATE_CHANGE(pcb, TCP_STATE_CLOSED);
+				tcp_pcb_release(pcb);
+				osMutexRelease(this->lock);
+				return -1;
+			}
+			// 次に送信するシーケンス番号の値を送信したデータの長さだけ増加
+			pcb->snd.nxt += slen;
+			// 送信済みデータ数も更新
+			sent += slen;
+		}
+		break;
+	default:
+		TCP_ERR_PRINT("invalid state %d", pcb->state);
+		osMutexRelease(this->lock);
+		return -1;
+	}
+	osMutexRelease(this->lock);
+	return sent;
+}
+
+ssize_t tcp_cmd_receive(int32_t desc, uint8_t *buf, size_t size)
+{
+	TCP_CB *this = get_myself();
+	struct tcp_pcb *pcb;
+	size_t remain, len;
+	osEvent evt;
+	
+	osMutexWait(this->lock, osWaitForever);
+	pcb = tcp_pcb_get(desc);
+	if (pcb == NULL) {
+		TCP_ERR_PRINT("pcb not found, desc=%d", desc);
+		osMutexRelease(this->lock);
+		return osErrorResource;
+	}
+RETRY:
+	switch (pcb->state) {
+	case TCP_STATE_SYN_RECEIVED:
+		// 受信バッファに蓄積されているデータ量を計算
+		remain = sizeof(pcb->buf) - pcb->rcv.wnd;
+		// 今受信バッファにない、、、
+		if (!remain) {
+			// 受信するまで待つ（ミューテックスはいったん解放）
+			osMutexRelease(this->lock);
+			evt = osSignalWait(TCP_EVENT_ALL_EVENT, osWaitForever);
+			osMutexWait(this->lock, osWaitForever);
+			if ((evt.status != osEventSignal) || (evt.value.signals & TCP_EVENT_INTERRUPT)) {
+				TCP_DBG_PRINT("interrupted");
+				tcp_pcb_release(pcb);
+				osMutexRelease(this->lock);
+				return -1;
+			}
+			goto RETRY;
+		}
+		break;
+	default:
+		TCP_ERR_PRINT("unknown state %d", pcb->state);
+		osMutexRelease(this->lock);
+		return -1;
+	}
+	// データの読み出し
+	len = MIN(size, remain);
+	memcpy(buf, pcb->buf, len);
+	memmove(pcb->buf, pcb->buf + len, remain - len);
+	// ウィンドウサイズの更新
+	pcb->rcv.wnd += len;
+	osMutexRelease(this->lock);
+	
+	return len;
 }

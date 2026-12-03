@@ -546,7 +546,7 @@ osStatus ip_endp_pton(const char *p, ip_endp_t *n)
 		return osErrorResource;
 	}
 	port = strtol(sep+1, NULL, 10);
-	if ((port <= 0) || (port > UINT16_MAX)) {
+	if ((port < 0) || (port > UINT16_MAX)) {
 		return osErrorResource;
 	}
 	n->port = hton16(port);

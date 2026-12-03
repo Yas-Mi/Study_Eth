@@ -65,6 +65,7 @@ typedef struct {
 	osMutexId		lock;					// ミューテックス
 	osPoolId		udp_pkt_id;				// ネットワークプロトコル用のメモリプールI
 	struct udp_pcb	pcbs[UDP_PCB_SIZE];
+	uint8_t send_buf[IP_PAYLOAD_SIZE_MAX];
 }UDP_CB;
 static UDP_CB udp_cb;
 #define get_myself() (&udp_cb)
@@ -184,7 +185,8 @@ static void udp_input(const struct ip_hdr *iphdr, const uint8_t *data, size_t le
 
 static ssize_t udp_output(ip_endp_t src, ip_endp_t dst, const uint8_t *data, size_t len)
 {
-	uint8_t buf[IP_PAYLOAD_SIZE_MAX];
+	UDP_CB *this = get_myself();
+	uint8_t *buf = this->send_buf;
 	struct udp_hdr *hdr;
 	struct pseudo_hdr pseudo;
 	uint16_t total, psum = 0;
