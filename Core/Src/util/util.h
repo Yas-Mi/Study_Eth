@@ -1,5 +1,12 @@
 #include "console.h"
 
+#ifndef MAX
+#define MAX(x, y) ((x) > (y) ? (x) : (y))
+#endif
+#ifndef MIN
+#define MIN(x, y) ((x) < (y) ? (x) : (y))
+#endif
+
 #define logf(fmt, ...)  console_printf(fmt, ##__VA_ARGS__)
 
 #define errorf(fmt, ...) logf("[E]:"fmt" (%s, %d, %s)\n", ##__VA_ARGS__, __FILE__, __LINE__, __func__)	// エラー用
@@ -59,6 +66,7 @@ extern uint32_t ntoh32(uint32_t h);
 
 extern osStatus util_init(void);
 extern uint16_t rondom16(void);
+extern uint32_t rondom32(void);
 
 extern void queue_init(struct queue *queue);
 extern struct queue_entry * queue_push(struct queue *queue, void *data);
