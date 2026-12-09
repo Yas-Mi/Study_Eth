@@ -31,6 +31,7 @@
 #define TCP_OPEN_EVENT		(5)
 #define TCP_CLOSE_EVENT		(6)
 #define TCP_RECEIVE_EVENT	(7)
+#define TCP_SEND_EVENT		(8)
 
 // イベント関数
 typedef void (*EVENT_FUNC)(void *data);
@@ -309,11 +310,11 @@ static void tcp_close(void *data)
 	console_printf("close succsess! desc=%d\n", desc);
 }
 
-// close
+// receive
 static void tcp_receive(void *data)
 {
 	int32_t desc = *((int32_t*)data);
-	uint8_t buf[128];
+	uint8_t buf[128] = {0};
 	ssize_t n;
 	uint8_t i;
 	
@@ -325,12 +326,25 @@ static void tcp_receive(void *data)
 	}
 	
 	console_printf("dsplay tcp data");
-	for (i = 0; i < 128; i++) {
-		console_printf("0x%x", buf[i]);
+	for (i = 0; (i < n) && (i < 128); i++) {
 		if (i%16 == 0) {
 			console_printf("\n");
 		}
+		console_printf("0x%x ", buf[i]);
 	}
+}
+
+// send
+static void tcp_send(void *data)
+{
+	uint32_t *d = (uint32_t*)data;
+	int32_t desc = (int32_t)*d++;
+	int32_t snd_data = (uint32_t)*d++;
+	ssize_t n;
+	
+	// 送信
+	n = tcp_cmd_send(desc, &snd_data, 1);
+	console_printf("send cnt:%d", n);
 }
 
 // イベント処理
@@ -343,6 +357,7 @@ static const EVENT_FUNC event_func[] = {
 	tcp_open,		// TCP_OPEN_EVENT
 	tcp_close,		// TCP_CLOSE_EVENT
 	tcp_receive,	// TCP_RECEIVE_EVENT
+	tcp_send,		// TCP_SEND_EVENT
 };
 
 // テスト用タスク
@@ -597,6 +612,36 @@ static void eth_test_cmd_tcp_receive(int argc, char *argv[])
 	return;
 }
 
+// 受信
+static void eth_test_cmd_tcp_send(int argc, char *argv[])
+{
+	ETH_TEST_CB *this =  get_myself();
+	MAILQUEUE *queue;
+	
+	// 引数チェック
+	if (argc < 3) {
+		console_printf("%s <desc> <send_data>\n");
+		return;
+	}
+	
+	// バッファ取得
+	queue = (MAILQUEUE*)osMailAlloc(this->MailHandle, 0);
+	if (queue == NULL) {
+		errorf("osMailAlloc() failure");
+		return;
+	}
+	
+	// 設定
+	queue->event = TCP_SEND_EVENT;
+	queue->data[0] = atoi(argv[1]);
+	queue->data[1] = atoi(argv[2]);
+	
+	// メッセージ送信
+	osMailPut(this->MailHandle, queue);
+	
+	return;
+}
+
 // コマンド設定関数
 void eth_test_set_cmd(void)
 {
@@ -623,6 +668,9 @@ void eth_test_set_cmd(void)
 	console_set_command(&cmd);
 	cmd.input = "eth_tcp_receive";
 	cmd.func = eth_test_cmd_tcp_receive;
+	console_set_command(&cmd);
+	cmd.input = "eth_tcp_send";
+	cmd.func = eth_test_cmd_tcp_send;
 	console_set_command(&cmd);
 }
 

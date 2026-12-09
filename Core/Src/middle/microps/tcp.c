@@ -806,7 +806,7 @@ ssize_t tcp_cmd_send(int32_t desc, uint8_t *data, size_t len)
 	}
 RETRY:
 	switch (pcb->state) {
-	case TCP_STATE_SYN_RECEIVED:
+	case TCP_STATE_ESTABLISHED:
 		// すべてのデータを送りきるまでループ
 		while (sent < (ssize_t)len) {
 			// 相手のキャパシティを計算
@@ -832,7 +832,7 @@ RETRY:
 			// 送信サイズを決定
 			slen = MIN(MIN(pcb->mss, len - sent), cap);
 			// ACKフラグとPSHフラグを指定 PSHは、データを速やかにアプリケーションに引き渡すという意味だが、実際にはあまり意味をなさないという
-			if (tcp_output(pcb, (TCP_FLG_ACK | TCP_FLG_PSH), NULL, 0) == -1) {
+			if (tcp_output(pcb, (TCP_FLG_ACK | TCP_FLG_PSH), data + sent, slen) == -1) {
 				TCP_ERR_PRINT("tcp_output() failure");
 				TCP_STATE_CHANGE(pcb, TCP_STATE_CLOSED);
 				tcp_pcb_release(pcb);
@@ -870,7 +870,7 @@ ssize_t tcp_cmd_receive(int32_t desc, uint8_t *buf, size_t size)
 	}
 RETRY:
 	switch (pcb->state) {
-	case TCP_STATE_SYN_RECEIVED:
+	case TCP_STATE_ESTABLISHED:
 		// 受信バッファに蓄積されているデータ量を計算
 		remain = sizeof(pcb->buf) - pcb->rcv.wnd;
 		// 今受信バッファにない、、、
